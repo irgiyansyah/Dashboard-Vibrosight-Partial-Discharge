@@ -7,7 +7,7 @@ from urllib.error import URLError
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from fastapi import APIRouter, Path, Response
+from fastapi import APIRouter, Path, Request as FastAPIRequest, Response
 from pydantic import AwareDatetime, BaseModel, Field, FiniteFloat, ValidationError
 
 
@@ -23,6 +23,19 @@ SIMULATED_UNITS = (
     ("BLB-02", "Balambano", "Unit 2", 6.6, 56.4, 65.0, 1.21),
     ("KRB-01", "Karebbe", "Unit 1", 3.3, 37.5, 45.0, 0.61),
     ("KRB-02", "Karebbe", "Unit 2", 4.4, 50.8, 49.0, 0.65),
+)
+
+# Skenario lonjakan getaran sesaat untuk demo auto-detect lintas 3 PLTA
+AUTO_EXCURSION_CYCLE_SEC = 45.0
+AUTO_EXCURSION_WINDOW_SEC = 10.0
+AUTO_EXCURSION_TARGETS = (
+    ("LRN-02", "UGB X", 285.0),
+    ("BLB-01", "G Y", 272.0),
+    ("KRB-02", "T X", 362.0),
+    ("LRN-01", "LGB Y", 268.0),
+    ("BLB-02", "G X", 358.0),
+    ("KRB-01", "G Y", 278.0),
+    ("LRN-03", "TGB X", 364.0),
 )
 
 
@@ -53,9 +66,28 @@ def _wave(t: float, base: float, amp1: float, amp2: float, p1: float, p2: float,
     return round(max(5.0, val), 2)
 
 
+def _apply_auto_excursion(unit_id: str, channel: str, base_val: float, t: float) -> float:
+    """Memberi lonjakan sesaat yang halus secara bergilir agar auto-detect teruji otomatis."""
+    cycle_idx = int(t // AUTO_EXCURSION_CYCLE_SEC)
+    pos_in_cycle = t % AUTO_EXCURSION_CYCLE_SEC
+    if pos_in_cycle > AUTO_EXCURSION_WINDOW_SEC:
+        return base_val
+
+    target_unit, target_channel, peak_target = AUTO_EXCURSION_TARGETS[
+        cycle_idx % len(AUTO_EXCURSION_TARGETS)
+    ]
+    if unit_id != target_unit or channel != target_channel:
+        return base_val
+
+    # Kurva naik-turun halus (0 -> 1 -> 0) selama jendela 10 detik
+    ratio = math.sin(math.pi * (pos_in_cycle / AUTO_EXCURSION_WINDOW_SEC))
+    spiked = base_val + (peak_target - base_val) * ratio
+    return round(spiked, 2)
+
+
 def _simulated_vibration_channels(unit_id: str, t: float, phase: float) -> list[tuple[str, float, str]]:
     if unit_id.startswith("LRN-"):
-        return [
+        raw = [
             ("LGB X", _wave(t, 122.0, 18.0, 8.0, 5.0, 2.1, phase), "µm p-p"),
             ("LGB Y", _wave(t, 115.0, 16.0, 7.0, 5.4, 2.4, phase + 0.5), "µm p-p"),
             ("TGB X", _wave(t, 92.0, 15.0, 9.0, 4.3, 1.8, phase + 1.0), "µm p-p"),
@@ -63,16 +95,22 @@ def _simulated_vibration_channels(unit_id: str, t: float, phase: float) -> list[
             ("UGB X", _wave(t, 188.0, 14.0, 6.0, 6.1, 2.6, phase + 2.0), "µm p-p"),
             ("UGB Y", _wave(t, 184.0, 13.0, 6.0, 6.4, 2.9, phase + 2.5), "µm p-p"),
         ]
-    if unit_id.startswith("KRB-"):
-        return [
+    elif unit_id.startswith("KRB-"):
+        raw = [
             ("G X", _wave(t, 78.0, 24.0, 11.0, 4.6, 1.9, phase), "µm p-p"),
             ("G Y", _wave(t, 64.0, 18.0, 9.0, 5.1, 2.2, phase + 0.6), "µm p-p"),
             ("T X", _wave(t, 56.0, 12.0, 6.0, 4.2, 1.7, phase + 1.2), "µm p-p"),
             ("T Y", _wave(t, 58.0, 11.0, 5.0, 4.8, 2.1, phase + 1.8), "µm p-p"),
         ]
+    else:
+        raw = [
+            ("G X", _wave(t, 148.0, 14.0, 7.0, 5.2, 2.2, phase), "µm p-p"),
+            ("G Y", _wave(t, 154.0, 15.0, 6.0, 5.6, 2.5, phase + 0.7), "µm p-p"),
+        ]
+
     return [
-        ("G X", _wave(t, 148.0, 14.0, 7.0, 5.2, 2.2, phase), "µm p-p"),
-        ("G Y", _wave(t, 154.0, 15.0, 6.0, 5.6, 2.5, phase + 0.7), "µm p-p"),
+        (ch, _apply_auto_excursion(unit_id, ch, val, t), unit)
+        for ch, val, unit in raw
     ]
 
 
@@ -183,7 +221,7 @@ def read_snapshot(source_url, unit_id):
 
 
 @router.get("/overview")
-def latest_live_overview(response: Response):
+async def latest_live_overview(request: FastAPIRequest, response: Response):
     response.headers["Cache-Control"] = "no-store"
     source_url = os.getenv("HYDRO_LIVE_FEED_URL", "").strip()
     if source_url or not _simulation_enabled():
@@ -223,6 +261,11 @@ def latest_live_overview(response: Response):
             }
         )
 
+    # Auto-detect pelampauan ambang Alert (>=250) & Trip (>=350) lintas semua unit
+    monitor = getattr(request.app.state, "live_alert_demo", None)
+    if monitor is not None:
+        await monitor.ingest_live_units(units_data)
+
     hydrology = _simulated_hydrology(now, blb_outflow, krb_outflow)
     return {
         "status": "live",
@@ -233,19 +276,25 @@ def latest_live_overview(response: Response):
 
 
 @router.get("/units/{unit_id}")
-def latest_live_unit(
+async def latest_live_unit(
+    request: FastAPIRequest,
     response: Response,
     unit_id: str = Path(pattern=r"^[A-Z0-9][A-Z0-9-]{0,31}$"),
 ):
     response.headers["Cache-Control"] = "no-store"
     source_url = os.getenv("HYDRO_LIVE_FEED_URL", "").strip()
+    monitor = getattr(request.app.state, "live_alert_demo", None)
+
     if not source_url:
         if _simulation_enabled():
             now = datetime.now(timezone.utc)
+            readings = _simulated_readings(unit_id, now)
+            if monitor is not None:
+                await monitor.ingest_live_units([{"unit_id": unit_id, "readings": readings}])
             return {
                 "status": "live",
                 "simulated": True,
-                "readings": _simulated_readings(unit_id, now),
+                "readings": readings,
             }
         return {"status": "not_configured", "simulated": False, "readings": []}
 
@@ -266,6 +315,9 @@ def latest_live_unit(
         age_seconds = (now - reading.measured_at).total_seconds()
         fresh = -5 <= age_seconds <= max_age
         rows.append({**reading.model_dump(), "fresh": fresh})
+
+    if monitor is not None:
+        await monitor.ingest_live_units([{"unit_id": unit_id, "readings": rows}])
 
     if any(row["fresh"] and row["quality"] == "good" and row["value"] is not None for row in rows):
         status = "live"

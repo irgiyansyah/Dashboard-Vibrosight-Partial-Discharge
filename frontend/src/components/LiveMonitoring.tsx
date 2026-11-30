@@ -335,10 +335,10 @@ function HydroCascadeMap({
     <section className="hydro-cascade-card is-compact" aria-label="Skema aliran kaskade PLTA PT Vale">
       <div className="hydro-cascade-header">
         <div>
-          <h2>Skema Kaskade PLTA · Matano hingga Karebbe</h2>
+          <h2>Skema Kaskade PLTA </h2>
           <p>
             {simulated && <span className="hydro-live-demo-label">Data simulasi</span>}
-            Klik lingkaran unit (G1–G3) untuk membuka detail monitoring.
+            Peta Monitoring PLTA PT Vale Indonesia Tbk
           </p>
         </div>
         <div className="hydro-cascade-legend">
@@ -636,10 +636,6 @@ function LiveAlertDemo({
     }
   }
 
-  function handleStart() {
-    setPageCursors([null])
-    void runAction('/start', null)
-  }
 
   function handleFilterChange(nextUnit: string) {
     setFilterUnit(nextUnit)
@@ -687,7 +683,7 @@ function LiveAlertDemo({
 
         <div className="hydro-live-notifications-controls">
           <select
-            aria-label="Filter dan target unit notifikasi"
+            aria-label="Filter unit notifikasi"
             value={filterUnit}
             onChange={(e) => handleFilterChange(e.target.value)}
             className="hydro-live-notif-select"
@@ -700,13 +696,10 @@ function LiveAlertDemo({
             ))}
           </select>
 
-          <button
-            type="button"
-            onClick={handleStart}
-            disabled={saving || demo.running || demo.history_unavailable}
-          >
-            {demo.running ? 'Berjalan...' : demo.reading ? 'Ulangi simulasi' : 'Jalankan simulasi'}
-          </button>
+          <span className="hydro-live-autodetect-badge">
+            <span className="hydro-live-pulse-dot" />
+            Auto-detect
+          </span>
         </div>
       </div>
 

@@ -1,14 +1,13 @@
-"""In-app alert notifications driven by a synthetic Live reading with MariaDB history."""
+"""In-app auto-detect vibration alert notifications with MariaDB history."""
 
 import asyncio
 import logging
 import os
-import random
-from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict, dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import isfinite
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import pymysql
@@ -17,44 +16,23 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response
 from database import get_connection
 
 
-router = APIRouter(prefix="/api/live/alerts/demo", tags=["Live alert demo"])
+router = APIRouter(prefix="/api/live/alerts/demo", tags=["Live alert notifications"])
 logger = logging.getLogger("uvicorn.error")
 
 SOURCE = "simulation"
-DEFAULT_UNIT_ID = "LRN-02"
-DEFAULT_CHANNEL = "UGB X"
 ENGINEERING_UNIT = "µm p-p"
-DEMO_VALUES = (240, 260, 280, 355, 365)
-DEMO_INTERVAL_SECONDS = 2.5
 NORMAL_MINIMUM = 50
 ALERT_THRESHOLD = 250
 TRIP_THRESHOLD = 350
 MAX_AGE_SECONDS = 90
 PAGE_SIZE = 20
 
-ALL_UNIT_CHANNELS: dict[str, tuple[str, ...]] = {
-    "LRN-01": ("LGB X", "LGB Y", "TGB X", "TGB Y", "UGB X", "UGB Y"),
-    "LRN-02": ("LGB X", "LGB Y", "TGB X", "TGB Y", "UGB X", "UGB Y"),
-    "LRN-03": ("LGB X", "LGB Y", "TGB X", "TGB Y", "UGB X", "UGB Y"),
-    "BLB-01": ("G X", "G Y"),
-    "BLB-02": ("G X", "G Y"),
-    "KRB-01": ("G X", "G Y", "T X", "T Y"),
-    "KRB-02": ("G X", "G Y", "T X", "T Y"),
-}
-UNIT_ROTATION = tuple(ALL_UNIT_CHANNELS.keys())
+VALID_UNITS = frozenset(
+    {"LRN-01", "LRN-02", "LRN-03", "BLB-01", "BLB-02", "KRB-01", "KRB-02"}
+)
 
 Level = Literal["alert", "trip"]
 DB_ERRORS = (pymysql.MySQLError, KeyError, ValueError, OSError)
-
-
-@dataclass(frozen=True)
-class DemoReading:
-    value: float
-    measured_at: datetime
-    unit_id: str = DEFAULT_UNIT_ID
-    channel: str = DEFAULT_CHANNEL
-    unit: str = ENGINEERING_UNIT
-    quality: str = "good"
 
 
 @dataclass
@@ -98,25 +76,17 @@ def _normalize_unit_filter(unit_id: str | None) -> str | None:
     cleaned = unit_id.strip().upper()
     if cleaned == "" or cleaned == "ALL":
         return None
-    if cleaned not in ALL_UNIT_CHANNELS:
+    if cleaned not in VALID_UNITS:
         raise HTTPException(422, f"Unit '{unit_id}' tidak dikenali.")
     return cleaned
 
 
-class AlertHistory:
-    def check_available(self) -> None:
-        connection = None
-        try:
-            connection = get_connection()
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "SELECT sequence_id FROM live_alert_notifications LIMIT 1"
-                )
-                cursor.fetchone()
-        finally:
-            if connection is not None:
-                connection.close()
+def _is_vibration_unit(unit_text: str | None) -> bool:
+    u = (unit_text or "").lower()
+    return "µm" in u or "um" in u
 
+
+class AlertHistory:
     def list_events(
         self,
         before: int | None = None,
@@ -298,40 +268,117 @@ class AlertHistory:
                 connection.close()
 
 
-class AlertDemo:
+class AlertMonitor:
+    """Stateful real-time threshold detector across all 7 hydro units."""
+
     def __init__(self, history: AlertHistory | None = None) -> None:
         self.instance_id = str(uuid4())
         self.history = history or AlertHistory()
-        self.task: asyncio.Task[None] | None = None
-        self.reading: DemoReading | None = None
-        self.highest: ActiveAlert | None = None
-        self.current_unit_id: str = DEFAULT_UNIT_ID
-        self.current_channel: str = DEFAULT_CHANNEL
-        self.rotation_idx: int = 0
+        self.active_incidents: dict[tuple[str, str], ActiveAlert] = {}
+        self.last_peak_reading: dict[str, Any] | None = None
+        self.last_peak_unit_id: str = "LRN-01"
+        self.last_peak_channel: str = "UGB X"
         self.revision = 0
         self.run_failed = False
+        self._lock = asyncio.Lock()
 
-    @property
-    def running(self) -> bool:
-        return self.task is not None and not self.task.done()
+    async def ingest_live_units(self, units_payload: list[dict[str, Any]]) -> None:
+        """Automatically evaluate every vibration channel from live telemetry."""
+        async with self._lock:
+            now = datetime.now(timezone.utc)
+            highest_val = -1.0
+            highest_meta: tuple[str, str, datetime] | None = None
 
-    def _pick_run_targets(
-        self, requested_unit_id: str | None
-    ) -> tuple[tuple[str, str], tuple[str, str]]:
-        if requested_unit_id is not None:
-            channels = ALL_UNIT_CHANNELS[requested_unit_id]
-            ch1 = random.choice(channels)
-            ch2 = random.choice(channels)
-            return (requested_unit_id, ch1), (requested_unit_id, ch2)
+            for unit_item in units_payload:
+                unit_id = str(unit_item.get("unit_id") or "")
+                if not unit_id:
+                    continue
+                for reading in unit_item.get("readings") or []:
+                    if not _is_vibration_unit(reading.get("unit")):
+                        continue
+                    if reading.get("quality") != "good" or not reading.get("fresh", True):
+                        continue
+                    raw_val = reading.get("value")
+                    if raw_val is None or not isfinite(float(raw_val)):
+                        continue
 
-        # Mode Semua Unit: otomatis bergilir lintas 3 PLTA (7 unit)
-        u1 = UNIT_ROTATION[self.rotation_idx % len(UNIT_ROTATION)]
-        u2 = UNIT_ROTATION[(self.rotation_idx + 2) % len(UNIT_ROTATION)]
-        self.rotation_idx = (self.rotation_idx + 1) % len(UNIT_ROTATION)
-        return (
-            (u1, random.choice(ALL_UNIT_CHANNELS[u1])),
-            (u2, random.choice(ALL_UNIT_CHANNELS[u2])),
-        )
+                    val = float(raw_val)
+                    if val < 0:
+                        continue
+
+                    measured_at = reading.get("measured_at")
+                    if isinstance(measured_at, str):
+                        try:
+                            measured_at = datetime.fromisoformat(
+                                measured_at.replace("Z", "+00:00")
+                            )
+                        except ValueError:
+                            measured_at = now
+                    elif not isinstance(measured_at, datetime):
+                        measured_at = now
+
+                    if measured_at.tzinfo is None:
+                        measured_at = measured_at.replace(tzinfo=timezone.utc)
+
+                    age = (now - measured_at).total_seconds()
+                    if not -5 <= age <= MAX_AGE_SECONDS:
+                        continue
+
+                    channel = str(reading.get("channel") or "Getaran")
+                    if val > highest_val:
+                        highest_val = val
+                        highest_meta = (unit_id, channel, measured_at)
+
+                    key = (unit_id, channel)
+                    active = self.active_incidents.get(key)
+
+                    if val < ALERT_THRESHOLD:
+                        if val >= NORMAL_MINIMUM and active is not None:
+                            self.active_incidents.pop(key, None)
+                        continue
+
+                    level: Level = "trip" if val >= TRIP_THRESHOLD else "alert"
+                    try:
+                        if active is not None and (
+                            active.level == level or active.level == "trip"
+                        ):
+                            active.last_value = val
+                            active.peak_value = max(active.peak_value, val)
+                            active.last_measured_at = measured_at
+                            await asyncio.to_thread(self.history.update_event, active)
+                        else:
+                            event = ActiveAlert(
+                                id=str(uuid4()),
+                                unit_id=unit_id,
+                                channel=channel,
+                                level=level,
+                                threshold=(
+                                    TRIP_THRESHOLD
+                                    if level == "trip"
+                                    else ALERT_THRESHOLD
+                                ),
+                                first_value=val,
+                                peak_value=val,
+                                last_value=val,
+                                measured_at=measured_at,
+                                last_measured_at=measured_at,
+                            )
+                            await asyncio.to_thread(self.history.insert_event, event)
+                            self.active_incidents[key] = event
+                        self.run_failed = False
+                        self.revision += 1
+                    except DB_ERRORS as error:
+                        self.run_failed = True
+                        logger.error("Gagal menyimpan notifikasi otomatis: %s", error)
+
+            if highest_meta is not None:
+                self.last_peak_unit_id, self.last_peak_channel, peak_ts = highest_meta
+                self.last_peak_reading = {
+                    "value": round(highest_val, 2),
+                    "measured_at": peak_ts,
+                    "unit_id": self.last_peak_unit_id,
+                    "channel": self.last_peak_channel,
+                }
 
     async def snapshot(
         self,
@@ -350,146 +397,25 @@ class AlertDemo:
                 PAGE_SIZE,
             )
         except DB_ERRORS as error:
-            logger.error("Gagal membaca riwayat notifikasi simulasi: %s", error)
+            logger.error("Gagal membaca riwayat notifikasi: %s", error)
             history_unavailable = True
 
         return {
             "enabled": True,
+            "auto_detect": True,
             "instance_id": self.instance_id,
             "revision": self.revision,
-            "running": self.running,
+            "running": len(self.active_incidents) > 0,
+            "active_count": len(self.active_incidents),
             "history_unavailable": history_unavailable,
             "run_failed": self.run_failed,
-            "unit_id": self.current_unit_id,
-            "channel": self.current_channel,
+            "unit_id": self.last_peak_unit_id,
+            "channel": self.last_peak_channel,
             "unit": ENGINEERING_UNIT,
-            "reading": asdict(self.reading) if self.reading else None,
+            "reading": self.last_peak_reading,
             "events": events,
             "next_before": next_before,
         }
-
-    async def evaluate(self, reading: DemoReading) -> None:
-        age = (datetime.now(timezone.utc) - reading.measured_at).total_seconds()
-        if (
-            reading.quality != "good"
-            or reading.unit != ENGINEERING_UNIT
-            or not isfinite(reading.value)
-            or reading.value < 0
-            or not -5 <= age <= MAX_AGE_SECONDS
-            or (
-                self.reading is not None
-                and reading.measured_at <= self.reading.measured_at
-            )
-        ):
-            return
-
-        self.reading = reading
-        self.current_unit_id = reading.unit_id
-        self.current_channel = reading.channel
-        self.revision += 1
-        value = reading.value
-        if value < ALERT_THRESHOLD:
-            if value >= NORMAL_MINIMUM:
-                self.highest = None
-            return
-
-        level: Level = "trip" if value >= TRIP_THRESHOLD else "alert"
-        if (
-            self.highest is not None
-            and self.highest.unit_id == reading.unit_id
-            and self.highest.channel == reading.channel
-        ):
-            if self.highest.level == level or self.highest.level == "trip":
-                self.highest.last_value = value
-                self.highest.peak_value = max(self.highest.peak_value, value)
-                self.highest.last_measured_at = reading.measured_at
-                await asyncio.to_thread(self.history.update_event, self.highest)
-                return
-
-        event = ActiveAlert(
-            id=str(uuid4()),
-            unit_id=reading.unit_id,
-            channel=reading.channel,
-            level=level,
-            threshold=TRIP_THRESHOLD if level == "trip" else ALERT_THRESHOLD,
-            first_value=value,
-            peak_value=value,
-            last_value=value,
-            measured_at=reading.measured_at,
-            last_measured_at=reading.measured_at,
-        )
-        await asyncio.to_thread(self.history.insert_event, event)
-        self.highest = event
-
-    async def start(self, requested_unit_id: str | None = None) -> None:
-        if self.running:
-            raise HTTPException(409, "Simulasi masih berjalan.")
-
-        try:
-            await asyncio.to_thread(self.history.check_available)
-        except DB_ERRORS as error:
-            logger.error("Riwayat notifikasi tidak tersedia saat start: %s", error)
-            raise HTTPException(
-                503,
-                "Riwayat notifikasi tidak tersedia. Periksa MariaDB dan tabel live_alert_notifications.",
-            ) from None
-
-        (alert_unit, alert_ch), (trip_unit, trip_ch) = self._pick_run_targets(
-            requested_unit_id
-        )
-        steps: list[tuple[float, str, str]] = [
-            (DEMO_VALUES[0], alert_unit, alert_ch),
-            (DEMO_VALUES[1], alert_unit, alert_ch),
-            (DEMO_VALUES[2], alert_unit, alert_ch),
-            (DEMO_VALUES[3], trip_unit, trip_ch),
-            (DEMO_VALUES[4], trip_unit, trip_ch),
-        ]
-
-        self.reading = None
-        self.highest = None
-        self.current_unit_id = alert_unit
-        self.current_channel = alert_ch
-        self.run_failed = False
-        self.revision += 1
-
-        try:
-            first_val, first_unit, first_ch = steps[0]
-            await self.evaluate(
-                DemoReading(
-                    value=first_val,
-                    measured_at=datetime.now(timezone.utc),
-                    unit_id=first_unit,
-                    channel=first_ch,
-                )
-            )
-        except DB_ERRORS as error:
-            self.run_failed = True
-            self.revision += 1
-            logger.error("Penulisan awal simulasi gagal: %s", error)
-            raise HTTPException(
-                503,
-                "Gagal menulis simulasi ke database.",
-            ) from None
-
-        self.task = asyncio.create_task(self.run(steps[1:]))
-
-    async def run(self, remaining_steps: list[tuple[float, str, str]]) -> None:
-        try:
-            for value, u_id, ch in remaining_steps:
-                await asyncio.sleep(DEMO_INTERVAL_SECONDS)
-                await self.evaluate(
-                    DemoReading(
-                        value=value,
-                        measured_at=datetime.now(timezone.utc),
-                        unit_id=u_id,
-                        channel=ch,
-                    )
-                )
-        except DB_ERRORS as error:
-            self.run_failed = True
-            logger.error("Simulasi berhenti karena penulisan DB gagal: %s", error)
-        finally:
-            self.revision += 1
 
     async def acknowledge(self, event_id: UUID) -> None:
         try:
@@ -506,37 +432,29 @@ class AlertDemo:
             ) from None
 
         if not found:
-            raise HTTPException(404, "Notifikasi simulasi tidak ditemukan.")
+            raise HTTPException(404, "Notifikasi tidak ditemukan.")
         self.revision += 1
 
 
 @asynccontextmanager
 async def live_alert_lifespan(app: FastAPI):
-    demo = (
-        AlertDemo()
-        if os.getenv("HYDRO_LIVE_ALERT_DEMO", "").strip() == "1"
-        else None
+    enabled = (
+        os.getenv("HYDRO_LIVE_ALERT_DEMO", "").strip() == "1"
+        or bool(os.getenv("HYDRO_LIVE_FEED_URL", "").strip())
     )
-    app.state.live_alert_demo = demo
-    try:
-        yield
-    finally:
-        if demo and demo.running:
-            assert demo.task is not None
-            demo.task.cancel()
-            with suppress(asyncio.CancelledError):
-                await demo.task
+    app.state.live_alert_demo = AlertMonitor() if enabled else None
+    yield
 
 
-def require_demo(request: Request) -> AlertDemo:
-    demo = getattr(request.app.state, "live_alert_demo", None)
-    if demo is None:
-        raise HTTPException(404, "Simulasi notifikasi belum diaktifkan.")
-    return demo
+def require_monitor(request: Request) -> AlertMonitor:
+    monitor = getattr(request.app.state, "live_alert_demo", None)
+    if monitor is None:
+        raise HTTPException(404, "Pemantauan notifikasi belum diaktifkan.")
+    return monitor
 
 
 @router.get("")
-async def get_demo(
+async def get_alerts(
     request: Request,
     response: Response,
     before: str | None = Query(default=None),
@@ -545,29 +463,16 @@ async def get_demo(
     response.headers["Cache-Control"] = "no-store"
     before_seq = _parse_before(before)
     unit_filter = _normalize_unit_filter(unit_id)
-    demo = getattr(request.app.state, "live_alert_demo", None)
+    monitor = getattr(request.app.state, "live_alert_demo", None)
     return (
-        await demo.snapshot(before=before_seq, unit_id=unit_filter)
-        if demo
+        await monitor.snapshot(before=before_seq, unit_id=unit_filter)
+        if monitor
         else {"enabled": False}
     )
 
 
-@router.post("/start")
-async def start_demo(
-    request: Request,
-    response: Response,
-    unit_id: str | None = Query(default=None),
-):
-    response.headers["Cache-Control"] = "no-store"
-    unit_filter = _normalize_unit_filter(unit_id)
-    demo = require_demo(request)
-    await demo.start(requested_unit_id=unit_filter)
-    return await demo.snapshot(unit_id=unit_filter)
-
-
 @router.post("/{event_id}/ack")
-async def acknowledge_demo_alert(
+async def acknowledge_alert(
     event_id: UUID,
     request: Request,
     response: Response,
@@ -577,6 +482,6 @@ async def acknowledge_demo_alert(
     response.headers["Cache-Control"] = "no-store"
     before_seq = _parse_before(before)
     unit_filter = _normalize_unit_filter(unit_id)
-    demo = require_demo(request)
-    await demo.acknowledge(event_id)
-    return await demo.snapshot(before=before_seq, unit_id=unit_filter)
+    monitor = require_monitor(request)
+    await monitor.acknowledge(event_id)
+    return await monitor.snapshot(before=before_seq, unit_id=unit_filter)
