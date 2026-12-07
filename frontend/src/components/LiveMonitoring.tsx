@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   CartesianGrid,
   Legend,
@@ -18,9 +18,10 @@ const apiBase = (
 ).replace(/\/+$/, '')
 const liveRefreshMs = 2_000
 const alertsUrl = `${apiBase}/api/live/alerts/demo`
-const demoActiveRefreshMs = 1_000
-const demoIdleRefreshMs = 5_000
+const demoActiveRefreshMs = 1_500
+const demoIdleRefreshMs = 2_000
 const maxTrendPoints = 25
+const GAUGE_MAX = 500
 
 // Urutan sesuai aliran kaskade: Larona -> Balambano -> Karebbe
 const plantOrder = ['Larona', 'Balambano', 'Karebbe'] as const
@@ -44,6 +45,9 @@ const qualityText = {
 } as const
 
 type Status = keyof typeof statusText
+type VibrationTone = 'normal' | 'alert' | 'alarm' | 'trip' | 'fail' | 'neutral'
+type AlertLevel = 'fail' | 'alert' | 'alarm' | 'trip'
+
 type Reading = {
   channel: string
   value: number | null
@@ -98,10 +102,19 @@ type OverviewResponse = {
 
 type TrendPoint = Record<string, string | number | null>
 
-type DemoOverride = {
+type PopupNotice = {
+  id: string
   unitId: string
+  plant: string
+  unitName: string
+  channel: string
+  axisLabel: string
+  tone: AlertLevel
   value: number
-} | null
+  thresholdText: string
+  reason: string
+  timestamp: string
+}
 
 type Props = {
   units: HydroUnit[]
@@ -110,16 +123,18 @@ type Props = {
   onSelectPage?: (page: string) => void
 }
 
-const levelText = {
-  alert: 'Alert / Awareness',
-  trip: 'Melewati Ambang Trip',
-} as const
+const levelText: Record<AlertLevel, string> = {
+  fail: 'FAIL (Sinyal < 50 µm p-p)',
+  alert: 'Alert (250–350 µm p-p)',
+  alarm: 'Alarm (350–400 µm p-p)',
+  trip: 'Melewati Ambang Trip (≥ 400 µm p-p)',
+}
 
 type DemoEvent = {
   id: string
   unit_id?: string
   channel?: string
-  level: keyof typeof levelText
+  level: AlertLevel
   threshold: number
   first_value: number
   peak_value: number
@@ -182,14 +197,22 @@ function lineStyleForChannel(channel: string): { color: string; dashed: boolean 
 function classifyLiveVibration(
   value: number | null,
   compact = false,
-): { label: string; tone: string } {
+): { label: string; tone: VibrationTone } {
   if (value === null || !Number.isFinite(value) || value < 0) {
     return { label: compact ? 'N/A' : 'Tidak tersedia', tone: 'neutral' }
   }
   if (value < 50) return { label: 'FAIL', tone: 'fail' }
   if (value < 250) return { label: 'Normal', tone: 'normal' }
-  if (value < 350) return { label: compact ? 'Alert' : 'Alert / Awareness', tone: 'alert' }
+  if (value < 350) return { label: 'Alert', tone: 'alert' }
+  if (value < 400) return { label: 'Alarm', tone: 'alarm' }
   return { label: compact ? 'Trip' : 'Melewati Ambang Trip', tone: 'trip' }
+}
+
+function extractAxis(channel: string): string {
+  const upper = channel.trim().toUpperCase()
+  if (upper.endsWith('X') || upper.includes(' X')) return 'Sumbu X'
+  if (upper.endsWith('Y') || upper.includes(' Y')) return 'Sumbu Y'
+  return 'Kanal Getaran'
 }
 
 function formatAlertChannelOrigin(unitId: string, channel: string, units: HydroUnit[]): string {
@@ -204,25 +227,84 @@ function formatAlertChannelOrigin(unitId: string, channel: string, units: HydroU
           ? `PLTA Karebbe (${unitId})`
           : unitId
 
-  const upper = channel.trim().toUpperCase()
-  const axis = upper.endsWith('X') || upper.includes(' X')
-    ? 'Sumbu X'
-    : upper.endsWith('Y') || upper.includes(' Y')
-      ? 'Sumbu Y'
-      : null
-
-  return axis ? `${plantLabel} · ${channel} (${axis})` : `${plantLabel} · ${channel}`
+  const axis = extractAxis(channel)
+  return axis !== 'Kanal Getaran' ? `${plantLabel} · ${channel} (${axis})` : `${plantLabel} · ${channel}`
 }
 
-function unitPeakVibration(unit: OverviewUnit, demoOverride: DemoOverride): number | null {
-  if (demoOverride && demoOverride.unitId === unit.unit_id) {
-    return demoOverride.value
+function describeTriggerReason(
+  tone: AlertLevel,
+  channel: string,
+  axisLabel: string,
+  value: number,
+): { thresholdText: string; reason: string } {
+  const formattedVal = numberFormat.format(value)
+  if (tone === 'trip') {
+    return {
+      thresholdText: '≥ 400 µm p-p (Batas Trip: 400–750)',
+      reason: `Amplitudo getaran pada kanal ${channel} (${axisLabel}) melonjak ke ${formattedVal} µm p-p dan melewati ambang Trip (≥ 400 µm p-p). Diperlukan pemeriksaan segera pada bearing/rotor unit.`,
+    }
   }
-  const vibVals = unit.readings
-    .filter(isVibrationReading)
-    .map((r) => r.value)
-    .filter((v): v is number => v !== null)
-  return vibVals.length > 0 ? Math.max(...vibVals) : null
+  if (tone === 'alarm') {
+    return {
+      thresholdText: '350–400 µm p-p (Batas Alarm)',
+      reason: `Amplitudo getaran pada kanal ${channel} (${axisLabel}) mencapai ${formattedVal} µm p-p dan masuk zona Alarm Oranye (350–400 µm p-p). Perlu kewaspadaan tinggi sebelum menyentuh batas Trip.`,
+    }
+  }
+  if (tone === 'alert') {
+    return {
+      thresholdText: '250–350 µm p-p (Batas Alert)',
+      reason: `Amplitudo getaran pada kanal ${channel} (${axisLabel}) meningkat ke ${formattedVal} µm p-p dan melewati batas Alert Kuning (250–350 µm p-p). Pantau tren kenaikan getaran.`,
+    }
+  }
+  return {
+    thresholdText: '< 50 µm p-p (Batas FAIL)',
+    reason: `Pembacaan pada kanal ${channel} (${axisLabel}) turun ke ${formattedVal} µm p-p (< 50 µm p-p). Mengindikasikan sinyal sensor terlalu rendah, potensi gangguan probe/kabel, atau kondisi unit tidak normal.`,
+  }
+}
+
+function evaluateUnitPrimaryStatus(unit: OverviewUnit): {
+  peak: number | null
+  tone: VibrationTone
+  triggerChannel: string
+  triggerValue: number | null
+} {
+  const vibReadings = unit.readings.filter(
+    (r): r is Reading & { value: number } => isVibrationReading(r) && r.value !== null,
+  )
+  if (vibReadings.length === 0) {
+    return { peak: null, tone: 'neutral', triggerChannel: '-', triggerValue: null }
+  }
+
+  // Cek kondisi ekstrem tertinggi (Trip > Alarm > Alert > FAIL > Normal)
+  const highest = vibReadings.reduce((a, b) => (b.value > a.value ? b : a))
+  const lowest = vibReadings.reduce((a, b) => (b.value < a.value ? b : a))
+
+  const highStatus = classifyLiveVibration(highest.value)
+  if (highStatus.tone === 'trip' || highStatus.tone === 'alarm' || highStatus.tone === 'alert') {
+    return {
+      peak: highest.value,
+      tone: highStatus.tone,
+      triggerChannel: highest.channel,
+      triggerValue: highest.value,
+    }
+  }
+
+  const lowStatus = classifyLiveVibration(lowest.value)
+  if (lowStatus.tone === 'fail') {
+    return {
+      peak: lowest.value,
+      tone: 'fail',
+      triggerChannel: lowest.channel,
+      triggerValue: lowest.value,
+    }
+  }
+
+  return {
+    peak: highest.value,
+    tone: 'normal',
+    triggerChannel: highest.channel,
+    triggerValue: highest.value,
+  }
 }
 
 function toneColor(tone: string): string {
@@ -230,7 +312,9 @@ function toneColor(tone: string): string {
     case 'normal':
       return '#16a34a'
     case 'alert':
-      return '#f59e0b'
+      return '#eab308'
+    case 'alarm':
+      return '#f97316'
     case 'trip':
       return '#dc2626'
     case 'fail':
@@ -263,8 +347,8 @@ function buildAlertsQuery(cursor: string | null, unitFilter: string): string {
 }
 
 function gaugeArcPath(startVal: number, endVal: number, cx = 110, cy = 104, r = 78): string {
-  const startAngle = Math.PI * (1 - startVal / 400)
-  const endAngle = Math.PI * (1 - endVal / 400)
+  const startAngle = Math.PI * (1 - startVal / GAUGE_MAX)
+  const endAngle = Math.PI * (1 - endVal / GAUGE_MAX)
   const x1 = cx + r * Math.cos(startAngle)
   const y1 = cy - r * Math.sin(startAngle)
   const x2 = cx + r * Math.cos(endAngle)
@@ -272,35 +356,46 @@ function gaugeArcPath(startVal: number, endVal: number, cx = 110, cy = 104, r = 
   return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 0 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`
 }
 
+function getCascadeAnchorClass(unitId: string): string {
+  if (unitId.startsWith('LRN')) return 'anchor-larona'
+  if (unitId.startsWith('BLB')) return 'anchor-balambano'
+  return 'anchor-karebbe'
+}
+
 function HydroCascadeMap({
   units,
   hydrology,
-  demoOverride,
   simulated,
+  activePopup,
+  onDismissPopup,
   onOpenUnit,
+  onOpenTrend,
 }: {
   units: OverviewUnit[]
   hydrology?: HydrologyData | null
-  demoOverride: DemoOverride
   simulated?: boolean
+  activePopup: PopupNotice | null
+  onDismissPopup: (id: string) => void
   onOpenUnit: (unitId: string) => void
+  onOpenTrend: (unitId: string) => void
 }) {
   const unitMap = new Map(units.map((u) => [u.unit_id, u]))
 
   function renderUnitNode(unitId: string, shortLabel: string, cx: number, cy: number) {
     const unit = unitMap.get(unitId)
-    const peak = unit ? unitPeakVibration(unit, demoOverride) : null
-    const status = classifyLiveVibration(peak)
-    const fill = toneColor(status.tone)
-    const blinking = status.tone === 'trip' || status.tone === 'alert'
+    const evalRes = unit ? evaluateUnitPrimaryStatus(unit) : null
+    const tone = evalRes?.tone ?? 'neutral'
+    const label = classifyLiveVibration(evalRes?.peak ?? null).label
+    const fill = toneColor(tone)
+    const blinking = tone === 'trip' || tone === 'alarm' || tone === 'alert' || tone === 'fail'
 
     return (
       <g
         key={unitId}
-        className={`hydro-cascade-unit ${blinking ? `is-${status.tone}` : ''}`}
+        className={`hydro-cascade-unit ${blinking ? `is-${tone}` : ''}`}
         role="button"
         tabIndex={0}
-        aria-label={`${unitId} status ${status.label}`}
+        aria-label={`${unitId} status ${label}`}
         onClick={() => onOpenUnit(unitId)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -310,8 +405,11 @@ function HydroCascadeMap({
         }}
       >
         <title>
-          {unitId} · {status.label}
-          {peak !== null ? ` (${numberFormat.format(peak)} µm p-p)` : ''} — klik untuk buka detail
+          {unitId} · {label}
+          {evalRes?.peak !== null && evalRes?.peak !== undefined
+            ? ` (${numberFormat.format(evalRes.peak)} µm p-p · ${evalRes.triggerChannel})`
+            : ''}{' '}
+          — klik untuk buka detail
         </title>
         {blinking && (
           <circle
@@ -319,7 +417,7 @@ function HydroCascadeMap({
             cy={cy}
             r="21"
             fill={fill}
-            opacity="0.28"
+            opacity="0.32"
             className="hydro-cascade-halo"
           />
         )}
@@ -335,21 +433,83 @@ function HydroCascadeMap({
     <section className="hydro-cascade-card is-compact" aria-label="Skema aliran kaskade PLTA PT Vale">
       <div className="hydro-cascade-header">
         <div>
-          <h2>Skema Kaskade PLTA </h2>
+          <h2>Skema Kaskade PLTA PT VALE Indonesia Tbk.</h2>
           <p>
             {simulated && <span className="hydro-live-demo-label">Data simulasi</span>}
-            Peta Monitoring PLTA PT Vale Indonesia Tbk
+            
           </p>
         </div>
         <div className="hydro-cascade-legend">
-          <span><i style={{ background: '#16a34a' }} />Normal</span>
-          <span><i style={{ background: '#f59e0b' }} />Alert</span>
-          <span><i style={{ background: '#dc2626' }} />Trip</span>
           <span><i style={{ background: '#8b5cf6' }} />FAIL</span>
+          <span><i style={{ background: '#16a34a' }} />Normal</span>
+          <span><i style={{ background: '#eab308' }} />Alert</span>
+          <span><i style={{ background: '#f97316' }} />Alarm</span>
+          <span><i style={{ background: '#dc2626' }} />Trip</span>
         </div>
       </div>
 
       <div className="hydro-cascade-svg-wrap">
+        {/* POP-UP CALLOUT TEPAT DI DEKAT UNIT BERMASALAH PADA SKEMA */}
+        {activePopup && (
+          <div
+            className={`hydro-cascade-popup tone-${activePopup.tone} ${getCascadeAnchorClass(activePopup.unitId)}`}
+            role="alert"
+            aria-live="assertive"
+          >
+            <div className="hydro-popup-head">
+              <span className={`hydro-popup-pill tone-${activePopup.tone}`}>
+                {activePopup.tone.toUpperCase()}
+              </span>
+              <strong>
+                {activePopup.plant} · {activePopup.unitName} ({activePopup.unitId})
+              </strong>
+              <button
+                type="button"
+                className="hydro-popup-close"
+                aria-label="Tutup notifikasi"
+                onClick={() => onDismissPopup(activePopup.id)}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="hydro-popup-metrics">
+              <span>
+                Kanal: <strong>{activePopup.channel} ({activePopup.axisLabel})</strong> · Nilai:{' '}
+                <strong>{numberFormat.format(activePopup.value)} µm p-p</strong>
+              </span>
+              <span>{activePopup.thresholdText}</span>
+            </div>
+
+            <p className="hydro-popup-reason">
+              <strong>Pemicu:</strong> {activePopup.reason}
+            </p>
+
+            <div className="hydro-popup-footer">
+              <span className="hydro-popup-time">{activePopup.timestamp}</span>
+              <div className="hydro-popup-actions">
+                <button
+                  type="button"
+                  className="hydro-popup-btn-link"
+                  onClick={() => {
+                    onDismissPopup(activePopup.id)
+                    onOpenTrend(activePopup.unitId)
+                  }}
+                >
+                  Lihat Tren
+                </button>
+                <button
+                  type="button"
+                  className="hydro-popup-btn-ok"
+                  onClick={() => onDismissPopup(activePopup.id)}
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <svg viewBox="0 0 1120 270" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Diagram aliran air dan status 7 unit PLTA">
           <defs>
             <linearGradient id="hydroSky" x1="0" y1="0" x2="0" y2="1">
@@ -484,22 +644,32 @@ function LiveVibrationGauge({
   value: number | null
   compact?: boolean
 }) {
-  const clamped = value !== null && Number.isFinite(value) ? Math.max(0, Math.min(400, value)) : 0
-  const needleDeg = -90 + (clamped / 400) * 180
+  const clamped =
+    value !== null && Number.isFinite(value)
+      ? Math.max(0, Math.min(GAUGE_MAX, value))
+      : 0
+  const needleDeg = -90 + (clamped / GAUGE_MAX) * 180
 
   return (
-    <div className={`hydro-live-gauge ${compact ? 'is-compact' : ''}`} aria-label="Gauge getaran unit">
+    <div className={`hydro-live-gauge ${compact ? 'is-compact' : ''}`} aria-label="Gauge getaran unit 0 sampai 500">
       <svg viewBox="0 0 220 124" role="img" aria-hidden="true">
+        {/* 0-50 FAIL Ungu */}
         <path d={gaugeArcPath(0, 50)} fill="none" stroke="#8b5cf6" strokeWidth="14" strokeLinecap="butt" />
+        {/* 50-250 Normal Hijau */}
         <path d={gaugeArcPath(50, 250)} fill="none" stroke="#16a34a" strokeWidth="14" strokeLinecap="butt" />
-        <path d={gaugeArcPath(250, 350)} fill="none" stroke="#f59e0b" strokeWidth="14" strokeLinecap="butt" />
-        <path d={gaugeArcPath(350, 400)} fill="none" stroke="#dc2626" strokeWidth="14" strokeLinecap="butt" />
+        {/* 250-350 Alert Kuning */}
+        <path d={gaugeArcPath(250, 350)} fill="none" stroke="#eab308" strokeWidth="14" strokeLinecap="butt" />
+        {/* 350-400 Alarm Oranye */}
+        <path d={gaugeArcPath(350, 400)} fill="none" stroke="#f97316" strokeWidth="14" strokeLinecap="butt" />
+        {/* 400-500 Trip Merah */}
+        <path d={gaugeArcPath(400, 500)} fill="none" stroke="#dc2626" strokeWidth="14" strokeLinecap="butt" />
 
-        <text x="20" y="114" fontSize="10" fill="#526980" textAnchor="middle">0</text>
-        <text x="36" y="65" fontSize="10" fill="#6b21a8" textAnchor="middle">50</text>
-        <text x="148" y="25" fontSize="10" fill="#b45309" textAnchor="middle">250</text>
-        <text x="190" y="65" fontSize="10" fill="#b91c1c" textAnchor="middle">350</text>
-        <text x="200" y="114" fontSize="10" fill="#526980" textAnchor="middle">400</text>
+        <text x="18" y="114" fontSize="9.5" fill="#526980" textAnchor="middle">0</text>
+        <text x="23" y="72" fontSize="9.5" fill="#6b21a8" textAnchor="middle">50</text>
+        <text x="110" y="15" fontSize="9.5" fill="#15803d" textAnchor="middle">250</text>
+        <text x="166" y="29" fontSize="9.5" fill="#ca8a04" textAnchor="middle">350</text>
+        <text x="190" y="53" fontSize="9.5" fill="#ea580c" textAnchor="middle">400</text>
+        <text x="202" y="114" fontSize="9.5" fill="#b91c1c" textAnchor="middle">500</text>
 
         <g
           className="hydro-live-gauge-needle"
@@ -525,11 +695,9 @@ function LiveVibrationGauge({
 function LiveAlertDemo({
   units,
   compact = false,
-  onDemoReadingChange,
 }: {
   units: HydroUnit[]
   compact?: boolean
-  onDemoReadingChange?: (override: DemoOverride) => void
 }) {
   const [pageCursors, setPageCursors] = useState<(string | null)[]>([null])
   const [filterUnit, setFilterUnit] = useState<string>('ALL')
@@ -544,15 +712,6 @@ function LiveAlertDemo({
 
   const currentCursor = pageCursors[pageCursors.length - 1] ?? null
   const demo = view.state
-
-  useEffect(() => {
-    if (!onDemoReadingChange) return
-    if (demo.enabled && demo.running && demo.reading) {
-      onDemoReadingChange({ unitId: demo.unit_id, value: demo.reading.value })
-    } else {
-      onDemoReadingChange(null)
-    }
-  }, [demo, onDemoReadingChange])
 
   useEffect(() => {
     const session = new AbortController()
@@ -636,7 +795,6 @@ function LiveAlertDemo({
     }
   }
 
-
   function handleFilterChange(nextUnit: string) {
     setFilterUnit(nextUnit)
     setPageCursors([null])
@@ -674,7 +832,7 @@ function LiveAlertDemo({
           <p>
             <span className="hydro-live-demo-label">Data simulasi</span>
             {demo.running
-              ? `Aktif: ${activeRunOrigin}`
+              ? `Terdeteksi: ${activeRunOrigin}`
               : filterUnit === 'ALL'
                 ? 'Seluruh Armada · 3 PLTA (7 Unit)'
                 : formatAlertChannelOrigin(filterUnit, 'Semua Kanal', units)}
@@ -705,13 +863,13 @@ function LiveAlertDemo({
 
       <div className="hydro-live-notifications-summary">
         <span>
-          Pembacaan:{' '}
+          Puncak:{' '}
           <strong>
             {demo.reading ? `${numberFormat.format(demo.reading.value)} ${demo.unit}` : '—'}
           </strong>
         </span>
         <span role="status">
-          {unread} belum dilihat{latestEvent ? ` · ${levelText[latestEvent.level]}` : ''}
+          {unread} belum dilihat{latestEvent ? ` · ${levelText[latestEvent.level] ?? latestEvent.level}` : ''}
         </span>
       </div>
 
@@ -722,7 +880,7 @@ function LiveAlertDemo({
       )}
       {demo.run_failed && (
         <p className="hydro-live-notifications-error" role="alert">
-          Simulasi berhenti karena penulisan riwayat ke database gagal.
+          Penulisan riwayat notifikasi ke database gagal. Pastikan kolom level mendukung fail/alert/alarm/trip.
         </p>
       )}
       {(connectionError || actionError) && (
@@ -742,10 +900,11 @@ function LiveAlertDemo({
             return (
               <li key={event.id} data-level={event.level}>
                 <div className="hydro-live-event-body">
-                  <h3>{levelText[event.level]}</h3>
+                  <h3>{levelText[event.level] ?? event.level.toUpperCase()}</h3>
                   <p className="hydro-live-event-origin">{evOrigin}</p>
                   <p>
-                    Puncak <strong>{numberFormat.format(event.peak_value)} {demo.unit}</strong> · Ambang {event.threshold} {demo.unit}
+                    {event.level === 'fail' ? 'Minimum' : 'Puncak'}{' '}
+                    <strong>{numberFormat.format(event.peak_value)} {demo.unit}</strong> · Ambang {event.threshold} {demo.unit}
                   </p>
                   <p>
                     <time dateTime={event.measured_at}>{timeFormat.format(new Date(event.measured_at))} WITA</time>
@@ -775,10 +934,6 @@ function LiveAlertDemo({
                             : 'Belum dilihat'}
                         </dd>
                       </div>
-                      <div>
-                        <dt>ID notifikasi</dt>
-                        <dd><code>{event.id}</code></dd>
-                      </div>
                     </dl>
                   </details>
                 </div>
@@ -799,7 +954,7 @@ function LiveAlertDemo({
         </ul>
       ) : (
         <p className="hydro-live-events-empty">
-          Belum ada riwayat notifikasi untuk pilihan unit ini. Klik <strong>Jalankan simulasi</strong> untuk menguji.
+          Belum ada riwayat pelampauan ambang untuk pilihan unit ini.
         </p>
       )}
 
@@ -842,7 +997,7 @@ function LiveVibrationChart({
           <h2>Tren getaran real-time · {unitLabel} ({channels.length} kanal)</h2>
           <p>
             {simulated && <span className="hydro-live-demo-label">Data simulasi</span>}
-            Pembaruan otomatis tiap 2 detik · X garis utuh, Y garis putus-putus · Batas 50 / 250 / 350 µm p-p
+            Pembaruan otomatis tiap 2 detik · X garis utuh, Y putus-putus · Batas 50 / 250 / 350 / 400 µm p-p
           </p>
         </div>
         <div className="hydro-live-chart-badges">
@@ -863,7 +1018,7 @@ function LiveVibrationChart({
             <CartesianGrid strokeDasharray="3 3" stroke="#d8e3eb" />
             <XAxis dataKey="timeLabel" tick={{ fontSize: 11, fill: '#526980' }} minTickGap={20} />
             <YAxis
-              domain={[0, 400]}
+              domain={[0, 500]}
               tick={{ fontSize: 11, fill: '#526980' }}
               unit=" µm"
             />
@@ -873,21 +1028,27 @@ function LiveVibrationChart({
             <Legend />
             <ReferenceLine
               y={50}
-              stroke="#7c3aed"
+              stroke="#8b5cf6"
               strokeDasharray="5 5"
               label={{ value: 'FAIL 50', position: 'insideTopRight', fill: '#7c3aed', fontSize: 11 }}
             />
             <ReferenceLine
               y={250}
-              stroke="#d97706"
+              stroke="#eab308"
               strokeDasharray="5 5"
-              label={{ value: 'Alert 250', position: 'insideTopRight', fill: '#b45309', fontSize: 11 }}
+              label={{ value: 'Alert 250', position: 'insideTopRight', fill: '#a16207', fontSize: 11 }}
             />
             <ReferenceLine
               y={350}
+              stroke="#f97316"
+              strokeDasharray="5 5"
+              label={{ value: 'Alarm 350', position: 'insideTopRight', fill: '#c2410c', fontSize: 11 }}
+            />
+            <ReferenceLine
+              y={400}
               stroke="#dc2626"
               strokeDasharray="5 5"
-              label={{ value: 'Trip 350', position: 'insideTopRight', fill: '#b91c1c', fontSize: 11 }}
+              label={{ value: 'Trip 400', position: 'insideTopRight', fill: '#b91c1c', fontSize: 11 }}
             />
             {channels.map((channel) => {
               const style = lineStyleForChannel(channel)
@@ -926,7 +1087,8 @@ export default function LiveMonitoring({
   const [result, setResult] = useState<(Snapshot & { unitId: string }) | null>(null)
   const [trendMap, setTrendMap] = useState<Record<string, TrendPoint[]>>({})
   const [channelMap, setChannelMap] = useState<Record<string, string[]>>({})
-  const [demoOverride, setDemoOverride] = useState<DemoOverride>(null)
+  const [popupNotices, setPopupNotices] = useState<PopupNotice[]>([])
+  const prevUnitTonesRef = useRef<Record<string, VibrationTone>>({})
   const [overview, setOverview] = useState<OverviewResponse>({
     status: 'loading',
     simulated: false,
@@ -946,6 +1108,7 @@ export default function LiveMonitoring({
   const isVibrationAnalysis = activePage === 'Vibration Analysis'
   const isAlarms = activePage === 'Alarms & Events'
 
+  // Polling seluruh 7 unit + deteksi perubahan warna skema untuk Pop-up Notification
   useEffect(() => {
     if (!isOverview) return
     const session = new AbortController()
@@ -959,7 +1122,53 @@ export default function LiveMonitoring({
         })
         if (!response.ok) throw new Error('Live overview unavailable')
         const data: OverviewResponse = await response.json()
-        if (!session.signal.aborted) setOverview(data)
+        if (session.signal.aborted) return
+
+        const newlyTriggered: PopupNotice[] = []
+        const nowStr = timeFormat.format(new Date())
+
+        for (const u of data.units || []) {
+          const evalRes = evaluateUnitPrimaryStatus(u)
+          const prevTone = prevUnitTonesRef.current[u.unit_id]
+          const tone = evalRes.tone
+          prevUnitTonesRef.current[u.unit_id] = tone
+
+          if (
+            (tone === 'fail' || tone === 'alert' || tone === 'alarm' || tone === 'trip') &&
+            tone !== prevTone &&
+            evalRes.triggerValue !== null
+          ) {
+            const axisLabel = extractAxis(evalRes.triggerChannel)
+            const { thresholdText, reason } = describeTriggerReason(
+              tone,
+              evalRes.triggerChannel,
+              axisLabel,
+              evalRes.triggerValue,
+            )
+            newlyTriggered.push({
+              id: `${u.unit_id}-${tone}-${Date.now()}`,
+              unitId: u.unit_id,
+              plant: `PLTA ${u.plant}`,
+              unitName: u.name,
+              channel: evalRes.triggerChannel,
+              axisLabel,
+              tone,
+              value: evalRes.triggerValue,
+              thresholdText,
+              reason,
+              timestamp: `${nowStr} WITA`,
+            })
+          }
+        }
+
+        if (newlyTriggered.length > 0) {
+          setPopupNotices((prev) => {
+            const merged = [...newlyTriggered, ...prev]
+            return merged.slice(0, 3)
+          })
+        }
+
+        setOverview(data)
       } catch {
         if (!session.signal.aborted) {
           setOverview({ status: 'api_error', simulated: false, units: [], hydrology: null })
@@ -1050,12 +1259,16 @@ export default function LiveMonitoring({
     onSelectPage?.(targetPage)
   }
 
+  function dismissPopup(id: string) {
+    setPopupNotices((prev) => prev.filter((item) => item.id !== id))
+  }
+
   if (isPartialDischarge) {
     return (
       <main className="hydro-live">
         <div className="hydro-live-header">
           <div>
-            <h1>Partial Discharge</h1>
+            <h1>Partial Discharge · Real-time</h1>
             <p>Pemantauan langsung Partial Discharge belum tersedia.</p>
           </div>
           <span className="hydro-live-status" data-status="not_configured">
@@ -1073,19 +1286,19 @@ export default function LiveMonitoring({
   }
 
   const pageTitle = isOverview
-    ? 'Overview(Live)'
+    ? 'Overview'
     : isVibrationAnalysis
-      ? 'Vibration Analysis'
+      ? 'Vibration Analysis · Real-time (Live)'
       : isAlarms
-        ? 'Alarms & Events'
-        : 'Unit Monitoring'
+        ? 'Alarms & Events · Real-time (Live)'
+        : 'Unit Monitoring · Real-time (Live)'
 
   const pageSubtitle = isOverview
     ? 'PT Vale Indonesia Hydroelectric Power Plant'
     : isVibrationAnalysis
       ? 'Animasi grafik tren getaran bergerak otomatis mengikuti jumlah kanal tiap PLTA.'
       : isAlarms
-        ? 'Notifikasi pelampauan ambang Alert dan Trip yang tersimpan di database lokal.'
+        ? 'Notifikasi pelampauan ambang FAIL, Alert, Alarm, dan Trip yang tersimpan di database lokal.'
         : 'Pembacaan langsung seluruh parameter operasi pada unit yang dipilih.'
 
   const headerStatus = isOverview ? overview.status : snapshot.status
@@ -1098,14 +1311,15 @@ export default function LiveMonitoring({
 
   const fleetCounts = overview.units.reduce(
     (acc, u) => {
-      const peak = unitPeakVibration(u, demoOverride)
-      const tone = classifyLiveVibration(peak).tone
+      const { tone } = evaluateUnitPrimaryStatus(u)
       if (tone === 'normal') acc.normal += 1
       else if (tone === 'alert') acc.alert += 1
-      else if (tone === 'trip' || tone === 'fail') acc.critical += 1
+      else if (tone === 'alarm') acc.alarm += 1
+      else if (tone === 'trip') acc.trip += 1
+      else if (tone === 'fail') acc.fail += 1
       return acc
     },
-    { normal: 0, alert: 0, critical: 0 },
+    { normal: 0, alert: 0, alarm: 0, trip: 0, fail: 0 },
   )
 
   return (
@@ -1129,12 +1343,13 @@ export default function LiveMonitoring({
             <div className="hydro-kpi-mini">
               <span>Status Armada</span>
               <strong>
-                {fleetCounts.normal} Normal · {fleetCounts.alert} Alert · {fleetCounts.critical} Kritis
+                {fleetCounts.normal} Normal · {fleetCounts.alert} Alert · {fleetCounts.alarm} Alarm · {fleetCounts.trip} Trip
+                {fleetCounts.fail > 0 ? ` · ${fleetCounts.fail} FAIL` : ''}
               </strong>
             </div>
             <span className="hydro-live-status" data-status={headerStatus} role="status">
               <span className="hydro-live-pulse-dot" />
-              {isSimulated && headerStatus === 'live' ? 'Live' : statusText[headerStatus]}
+              {isSimulated && headerStatus === 'live' ? 'Live · Data simulasi · 2 dtk' : statusText[headerStatus]}
             </span>
           </div>
         </div>
@@ -1145,7 +1360,7 @@ export default function LiveMonitoring({
             <p>{pageSubtitle}</p>
           </div>
           <span className="hydro-live-status" data-status={headerStatus} role="status">
-            {isSimulated && headerStatus === 'live' ? 'Live' : statusText[headerStatus]}
+            {isSimulated && headerStatus === 'live' ? 'Live · Data simulasi · Tiap 2 detik' : statusText[headerStatus]}
           </span>
         </div>
       )}
@@ -1179,8 +1394,8 @@ export default function LiveMonitoring({
                         <div className="hydro-live-plant-grid is-compact">
                           {groupUnits.map((u) => {
                             const vibList = u.readings.filter(isVibrationReading)
-                            const peakVib = unitPeakVibration(u, demoOverride)
-                            const vibStatus = classifyLiveVibration(peakVib, true)
+                            const evalRes = evaluateUnitPrimaryStatus(u)
+                            const vibStatus = classifyLiveVibration(evalRes.peak, true)
 
                             const mw = u.readings.find((r) => r.channel === 'Daya Aktif')?.value ?? null
                             const mvar = u.readings.find((r) => r.channel === 'Daya Reaktif')?.value ?? null
@@ -1192,17 +1407,17 @@ export default function LiveMonitoring({
                             const tempOil = u.readings.find((r) => r.channel === 'Temperatur Oli Bearing')?.value ?? null
 
                             return (
-                              <article key={u.unit_id} className={`hydro-live-unit-card is-compact tone-${vibStatus.tone}`}>
+                              <article key={u.unit_id} className={`hydro-live-unit-card is-compact tone-${evalRes.tone}`}>
                                 <div className="hydro-live-unit-card-top">
                                   <h3 title={`${u.unit_id} · ${u.name}`}>
                                     {u.unit_id} · {u.name.replace('Unit ', 'U')}
                                   </h3>
-                                  <span className="hydro-live-vib-badge" data-tone={vibStatus.tone}>
+                                  <span className="hydro-live-vib-badge" data-tone={evalRes.tone}>
                                     {vibStatus.label}
                                   </span>
                                 </div>
 
-                                <LiveVibrationGauge value={peakVib} compact />
+                                <LiveVibrationGauge value={evalRes.peak} compact />
 
                                 <div className="hydro-live-vib-channels" aria-label={`Kanal getaran ${u.unit_id}`}>
                                   {vibList.map((vib) => {
@@ -1278,18 +1493,16 @@ export default function LiveMonitoring({
                 <HydroCascadeMap
                   units={overview.units}
                   hydrology={overview.hydrology}
-                  demoOverride={demoOverride}
                   simulated={overview.simulated}
+                  activePopup={popupNotices[0] ?? null}
+                  onDismissPopup={dismissPopup}
                   onOpenUnit={(id) => openLiveUnit(id, 'Unit Monitoring')}
+                  onOpenTrend={(id) => openLiveUnit(id, 'Vibration Analysis')}
                 />
               </div>
 
               <div className="hydro-overview-main-right">
-                <LiveAlertDemo
-                  units={units}
-                  compact
-                  onDemoReadingChange={setDemoOverride}
-                />
+                <LiveAlertDemo units={units} compact />
               </div>
             </div>
           )}

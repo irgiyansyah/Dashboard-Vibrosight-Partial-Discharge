@@ -1142,3 +1142,303 @@
   font-weight: 700;
   white-space: nowrap;
 }
+/* =========================================================
+   STATUS BARU: ALARM (ORANYE) & FAIL (UNGU)
+   ========================================================= */
+.hydro-live-unit-card.is-compact.tone-alarm {
+  border-color: #fdba74;
+  background: #fff7ed;
+}
+
+.hydro-live-unit-card.is-compact.tone-fail {
+  border-color: #c4b5fd;
+  background: #f5f3ff;
+}
+
+.hydro-live-vib-badge[data-tone='alert'] {
+  background: #fef9c3;
+  color: #a16207;
+}
+
+.hydro-live-vib-badge[data-tone='alarm'] {
+  background: #ffedd5;
+  color: #c2410c;
+}
+
+.hydro-live-vib-chip.tone-alarm {
+  border-color: #f97316;
+  background: #fff7ed;
+}
+
+.hydro-live-vib-chip.tone-alarm strong {
+  color: #c2410c;
+}
+
+.hydro-live-events li[data-level='alarm'] {
+  background: #fff7ed;
+  border-color: #fed7aa;
+  border-left-color: #f97316;
+}
+
+.hydro-live-events li[data-level='alarm'] .hydro-live-event-body h3 {
+  color: #c2410c;
+}
+
+.hydro-live-events li[data-level='fail'] {
+  background: #f5f3ff;
+  border-color: #ddd6fe;
+  border-left-color: #8b5cf6;
+}
+
+.hydro-live-events li[data-level='fail'] .hydro-live-event-body h3 {
+  color: #6d28d9;
+}
+
+/* =========================================================
+   POP-UP NOTIFICATION OTOMATIS (PERUBAHAN WARNA SKEMA)
+   ========================================================= */
+.hydro-popup-stack {
+  position: fixed;
+  top: 62px;
+  right: 20px;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(410px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.hydro-popup-card {
+  pointer-events: auto;
+  background: #ffffff;
+  border-radius: 12px;
+  border: 1px solid #cbd5e1;
+  border-left: 5px solid #0f2942;
+  box-shadow: 0 14px 32px rgba(15, 23, 42, 0.22);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  animation: hydroPopupSlideIn 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes hydroPopupSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.hydro-popup-card.tone-trip {
+  border-color: #fca5a5;
+  border-left-color: #dc2626;
+  background: #fffafa;
+}
+
+.hydro-popup-card.tone-alarm {
+  border-color: #fdba74;
+  border-left-color: #f97316;
+  background: #fffaf5;
+}
+
+.hydro-popup-card.tone-alert {
+  border-color: #fde047;
+  border-left-color: #eab308;
+  background: #fefce8;
+}
+
+.hydro-popup-card.tone-fail {
+  border-color: #c4b5fd;
+  border-left-color: #8b5cf6;
+  background: #faf5ff;
+}
+
+.hydro-popup-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hydro-popup-head strong {
+  font-size: 12.5px;
+  color: #0f172a;
+  flex: 1;
+}
+
+.hydro-popup-pill {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: #ffffff;
+  letter-spacing: 0.03em;
+}
+
+.hydro-popup-pill.tone-trip { background: #dc2626; }
+.hydro-popup-pill.tone-alarm { background: #f97316; }
+.hydro-popup-pill.tone-alert { background: #ca8a04; }
+.hydro-popup-pill.tone-fail { background: #8b5cf6; }
+
+.hydro-popup-close {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.hydro-popup-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: #334155;
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid #e2e8f0;
+  border-radius: 7px;
+  padding: 6px 8px;
+}
+
+.hydro-popup-reason {
+  margin: 0;
+  font-size: 11px;
+  color: #1e293b;
+  line-height: 1.4;
+}
+
+.hydro-popup-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.hydro-popup-time {
+  font-size: 10px;
+  color: #64748b;
+}
+
+.hydro-popup-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hydro-popup-btn-link {
+  background: #0f2942;
+  color: #ffffff;
+  border: none;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.hydro-popup-btn-ok {
+  background: #ffffff;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+/* =========================================================
+   POP-UP CALLOUT MENEMPEL DI SKEMA KASKADE
+   ========================================================= */
+.hydro-cascade-card.is-compact {
+  overflow: visible;
+}
+
+.hydro-cascade-svg-wrap {
+  position: relative;
+}
+
+.hydro-cascade-popup {
+  position: absolute;
+  z-index: 40;
+  width: min(335px, 92%);
+  background: #ffffff;
+  border-radius: 10px;
+  border: 1.5px solid #cbd5e1;
+  border-left: 5px solid #0f2942;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.24);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  animation: hydroPopupSlideIn 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Panah kecil di bawah pop-up menunjuk ke blok PLTA */
+.hydro-cascade-popup::after {
+  content: '';
+  position: absolute;
+  bottom: -7px;
+  width: 12px;
+  height: 12px;
+  background: inherit;
+  border-right: 1.5px solid inherit;
+  border-bottom: 1.5px solid inherit;
+  transform: rotate(45deg);
+}
+
+/* Posisi otomatis sesuai PLTA yang bermasalah */
+.hydro-cascade-popup.anchor-larona {
+  left: 50%;
+  bottom: 54%;
+  transform: translateX(-50%);
+}
+.hydro-cascade-popup.anchor-larona::after {
+  left: 50%;
+  margin-left: -6px;
+}
+
+.hydro-cascade-popup.anchor-balambano {
+  left: 69%;
+  bottom: 44%;
+  transform: translateX(-50%);
+}
+.hydro-cascade-popup.anchor-balambano::after {
+  left: 52%;
+  margin-left: -6px;
+}
+
+.hydro-cascade-popup.anchor-karebbe {
+  right: 12px;
+  bottom: 36%;
+}
+.hydro-cascade-popup.anchor-karebbe::after {
+  right: 48px;
+}
+
+.hydro-cascade-popup.tone-trip {
+  border-color: #fca5a5;
+  border-left-color: #dc2626;
+  background: #fffafa;
+}
+.hydro-cascade-popup.tone-alarm {
+  border-color: #fdba74;
+  border-left-color: #f97316;
+  background: #fffaf5;
+}
+.hydro-cascade-popup.tone-alert {
+  border-color: #fde047;
+  border-left-color: #eab308;
+  background: #fefce8;
+}
+.hydro-cascade-popup.tone-fail {
+  border-color: #c4b5fd;
+  border-left-color: #8b5cf6;
+  background: #faf5ff;
+}

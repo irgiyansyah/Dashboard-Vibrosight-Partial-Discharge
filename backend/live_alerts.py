@@ -21,9 +21,10 @@ logger = logging.getLogger("uvicorn.error")
 
 SOURCE = "simulation"
 ENGINEERING_UNIT = "µm p-p"
-NORMAL_MINIMUM = 50
+FAIL_THRESHOLD = 50
 ALERT_THRESHOLD = 250
-TRIP_THRESHOLD = 350
+ALARM_THRESHOLD = 350
+TRIP_THRESHOLD = 400
 MAX_AGE_SECONDS = 90
 PAGE_SIZE = 20
 
@@ -31,7 +32,8 @@ VALID_UNITS = frozenset(
     {"LRN-01", "LRN-02", "LRN-03", "BLB-01", "BLB-02", "KRB-01", "KRB-02"}
 )
 
-Level = Literal["alert", "trip"]
+Level = Literal["fail", "alert", "alarm", "trip"]
+LEVEL_RANK: dict[str, int] = {"fail": 1, "alert": 2, "alarm": 3, "trip": 4}
 DB_ERRORS = (pymysql.MySQLError, KeyError, ValueError, OSError)
 
 
@@ -84,6 +86,18 @@ def _normalize_unit_filter(unit_id: str | None) -> str | None:
 def _is_vibration_unit(unit_text: str | None) -> bool:
     u = (unit_text or "").lower()
     return "µm" in u or "um" in u
+
+
+def _classify_threshold(val: float) -> tuple[Level, int] | None:
+    if val < FAIL_THRESHOLD:
+        return "fail", FAIL_THRESHOLD
+    if val < ALERT_THRESHOLD:
+        return None
+    if val < ALARM_THRESHOLD:
+        return "alert", ALERT_THRESHOLD
+    if val < TRIP_THRESHOLD:
+        return "alarm", ALARM_THRESHOLD
+    return "trip", TRIP_THRESHOLD
 
 
 class AlertHistory:
@@ -331,19 +345,33 @@ class AlertMonitor:
 
                     key = (unit_id, channel)
                     active = self.active_incidents.get(key)
+                    classified = _classify_threshold(val)
 
-                    if val < ALERT_THRESHOLD:
-                        if val >= NORMAL_MINIMUM and active is not None:
+                    if classified is None:
+                        if active is not None:
                             self.active_incidents.pop(key, None)
                         continue
 
-                    level: Level = "trip" if val >= TRIP_THRESHOLD else "alert"
+                    level, threshold = classified
                     try:
-                        if active is not None and (
-                            active.level == level or active.level == "trip"
-                        ):
+                        same_or_higher_active = (
+                            active is not None
+                            and (
+                                active.level == level
+                                or (
+                                    active.level != "fail"
+                                    and level != "fail"
+                                    and LEVEL_RANK[active.level] >= LEVEL_RANK[level]
+                                )
+                            )
+                        )
+                        if same_or_higher_active and active is not None:
                             active.last_value = val
-                            active.peak_value = max(active.peak_value, val)
+                            active.peak_value = (
+                                min(active.peak_value, val)
+                                if active.level == "fail"
+                                else max(active.peak_value, val)
+                            )
                             active.last_measured_at = measured_at
                             await asyncio.to_thread(self.history.update_event, active)
                         else:
@@ -352,11 +380,7 @@ class AlertMonitor:
                                 unit_id=unit_id,
                                 channel=channel,
                                 level=level,
-                                threshold=(
-                                    TRIP_THRESHOLD
-                                    if level == "trip"
-                                    else ALERT_THRESHOLD
-                                ),
+                                threshold=threshold,
                                 first_value=val,
                                 peak_value=val,
                                 last_value=val,

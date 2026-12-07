@@ -26,16 +26,16 @@ SIMULATED_UNITS = (
 )
 
 # Skenario lonjakan getaran sesaat untuk demo auto-detect lintas 3 PLTA
-AUTO_EXCURSION_CYCLE_SEC = 45.0
+AUTO_EXCURSION_CYCLE_SEC = 35.0
 AUTO_EXCURSION_WINDOW_SEC = 10.0
 AUTO_EXCURSION_TARGETS = (
-    ("LRN-02", "UGB X", 285.0),
-    ("BLB-01", "G Y", 272.0),
-    ("KRB-02", "T X", 362.0),
-    ("LRN-01", "LGB Y", 268.0),
-    ("BLB-02", "G X", 358.0),
-    ("KRB-01", "G Y", 278.0),
-    ("LRN-03", "TGB X", 364.0),
+    ("LRN-02", "UGB X", 295.0),   # Alert (Kuning)
+    ("BLB-01", "G Y", 375.0),     # Alarm (Oranye)
+    ("KRB-02", "T X", 445.0),     # Trip (Merah)
+    ("LRN-01", "LGB Y", 32.0),    # FAIL (Ungu)
+    ("BLB-02", "G X", 430.0),     # Trip (Merah)
+    ("KRB-01", "G Y", 368.0),     # Alarm (Oranye)
+    ("LRN-03", "TGB X", 288.0),   # Alert (Kuning)
 )
 
 
@@ -97,10 +97,10 @@ def _simulated_vibration_channels(unit_id: str, t: float, phase: float) -> list[
         ]
     elif unit_id.startswith("KRB-"):
         raw = [
-            ("G X", _wave(t, 78.0, 24.0, 11.0, 4.6, 1.9, phase), "µm p-p"),
-            ("G Y", _wave(t, 64.0, 18.0, 9.0, 5.1, 2.2, phase + 0.6), "µm p-p"),
-            ("T X", _wave(t, 56.0, 12.0, 6.0, 4.2, 1.7, phase + 1.2), "µm p-p"),
-            ("T Y", _wave(t, 58.0, 11.0, 5.0, 4.8, 2.1, phase + 1.8), "µm p-p"),
+            ("G X", _wave(t, 92.0, 14.0, 6.0, 4.6, 1.9, phase), "µm p-p"),
+            ("G Y", _wave(t, 86.0, 12.0, 6.0, 5.1, 2.2, phase + 0.6), "µm p-p"),
+            ("T X", _wave(t, 82.0, 10.0, 5.0, 4.2, 1.7, phase + 1.2), "µm p-p"),
+            ("T Y", _wave(t, 84.0, 10.0, 5.0, 4.8, 2.1, phase + 1.8), "µm p-p"),
         ]
     else:
         raw = [
